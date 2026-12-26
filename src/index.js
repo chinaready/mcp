@@ -156,10 +156,42 @@ export async function callSearch(args, fetchImpl = fetch) {
 const CHAT_ENDPOINT = 'https://chinaready.co/api/assistant/chat';
 const ASK_QUERY_MAX = 400;
 const ASK_MAX_CITATIONS = 5;
+const ASK_DAY_SECONDS = 24 * 60 * 60;
+const DEFAULT_MCP_ASK_LIMIT = 6;
+const DEFAULT_APP_ASK_LIMIT = 10;
+const DEFAULT_ASK_DAILY_IP_LIMIT = 20;
 
-function askLimit(env) {
+const BLOCKED_ASK_BOT_PATTERN = /(?:\w*bot\b|\bcrawler\b|\bspider\b|\bprobe\b|\bprober\b|\bchecker\b|\bscanner\b|\bmonitor\b|\buptime\b|\bdirectory\b|\bbenchmark\b|\bmeasurement\b|kitscout|grid-station|ockluhypermarket|yozorai|eukollab|mcpyp|storkmcp|paron|toolhub|roi-agent|agent-client\/|agent-index|agent2tool|logicpacks|mcpcli\/|c02-verify|mcp-auth-probe|ziwei-recontact|sentineloracle|contextdog|rokmcp|doesitmcp|alalanet|aptlynx|boternity|mcpbeat|hostedmcp|cyberxyz)/i;
+
+export function classifyCallerSurface(ua) {
+  const value = String(ua || '').trim();
+  if (/^WB\/\d+\s+CFNetwork\//i.test(value) || /^ChinareadyWB-iOS\//i.test(value)) {
+    return 'ios_app';
+  }
+  if (/^okhttp\//i.test(value) || /^ChinareadyWB-Android\//i.test(value)) {
+    return 'android_app';
+  }
+  return 'mcp';
+}
+
+export function isBlockedAskBot(ua) {
+  if (classifyCallerSurface(ua) !== 'mcp') return false;
+  const value = String(ua || '').trim();
+  if (!value) return false;
+  return BLOCKED_ASK_BOT_PATTERN.test(value);
+}
+
+function askLimit(env, surface = 'mcp') {
   const limit = Number.parseInt(env?.ASSISTANT_RATE_LIMIT, 10);
-  return Number.isFinite(limit) && limit > 0 ? limit : 30;
+  if (Number.isFinite(limit) && limit > 0) return limit;
+  return surface === 'ios_app' || surface === 'android_app'
+    ? DEFAULT_APP_ASK_LIMIT
+    : DEFAULT_MCP_ASK_LIMIT;
+}
+
+function askDailyLimit(env) {
+  const limit = Number.parseInt(env?.ASSISTANT_DAILY_IP_LIMIT, 10);
+  return Number.isFinite(limit) && limit > 0 ? limit : DEFAULT_ASK_DAILY_IP_LIMIT;
 }
 
 function askWindowSeconds(env) {
@@ -167,7 +199,25 @@ function askWindowSeconds(env) {
   return Number.isFinite(seconds) && seconds > 0 ? seconds : 600;
 }
 
-// Per client-IP sliding-window counter over the Workers Cache API — same
+async function consumeAskBucket(cacheKey, limit, windowSeconds, now = Date.now()) {
+  const key = new Request(`https://ask-rate-limit.invalid/${cacheKey}`);
+  const cached = await caches.default.match(key);
+  const rawState = cached ? await cached.json().catch(() => null) : null;
+  const isActive = rawState && typeof rawState.expiresAt === 'number' && rawState.expiresAt > now;
+  const count = isActive ? Number(rawState.count) || 0 : 0;
+  const expiresAt = isActive ? rawState.expiresAt : now + (windowSeconds * 1000);
+  if (count >= limit) return false;
+  const remainingTtl = Math.max(1, Math.ceil((expiresAt - now) / 1000));
+  await caches.default.put(
+    key,
+    new Response(JSON.stringify({ count: count + 1, expiresAt }), {
+      headers: { 'Cache-Control': `max-age=${remainingTtl}`, 'Content-Type': 'application/json' },
+    }),
+  );
+  return true;
+}
+
+// Per client-IP fixed-window counters over the Workers Cache API — same
 // mechanism as the site assistant. In tests (no `caches` global) an
 // env.askLimiter stub may be provided.
 function timingSafeEqualString(a, b) {
@@ -184,7 +234,7 @@ function timingSafeEqualString(a, b) {
 // client-supplied pair and injects X-Client-IP + X-Trusted-Proxy (shared
 // secret, env TRUSTED_PROXY_SECRET), so the per-IP ask limit keys on the
 // real user instead of the ECS egress IP (which would otherwise share one
-// 30-req/10-min bucket across every mainland user). Timing-safe compare,
+// bucket across every mainland user). Timing-safe compare,
 // same shape as the site's trusted-caller check; any other caller keeps
 // the Cloudflare edge IP.
 export function resolveRequestIp(request, env) {
@@ -197,34 +247,42 @@ export function resolveRequestIp(request, env) {
   return request.headers.get('cf-connecting-ip') || 'unknown';
 }
 
-export async function allowAsk(env, ip, scope = 'ask') {
+export async function allowAsk(env, ip, surfaceOrScope = 'ask') {
   if (env?.askLimiter) return env.askLimiter.check(ip);
   if (typeof caches === 'undefined') return true;
 
-  const key = new Request(`https://ask-rate-limit.invalid/${scope}:${encodeURIComponent(ip || 'unknown')}`);
-  const cached = await caches.default.match(key);
-  const state = cached ? await cached.json().catch(() => null) : null;
-  if (state && Number(state.count) >= askLimit(env)) return false;
-  await caches.default.put(
-    key,
-    new Response(JSON.stringify({ count: (state ? Number(state.count) : 0) + 1 }), {
-      headers: { 'Cache-Control': `max-age=${askWindowSeconds(env)}`, 'Content-Type': 'application/json' },
-    }),
-  );
+  const safeIp = encodeURIComponent(ip || 'unknown');
+  const now = Date.now();
+  const isKnownSurface = surfaceOrScope === 'ios_app' || surfaceOrScope === 'android_app' || surfaceOrScope === 'mcp';
+  const surface = isKnownSurface ? surfaceOrScope : 'mcp';
+  const scope = isKnownSurface ? `ask:${surface}` : surfaceOrScope;
+
+  if (!(await consumeAskBucket(`${scope}:${safeIp}`, askLimit(env, surface), askWindowSeconds(env), now))) {
+    return false;
+  }
+  if (!(await consumeAskBucket(`ask-day:${safeIp}`, askDailyLimit(env), ASK_DAY_SECONDS, now))) {
+    return false;
+  }
   return true;
 }
 
-async function askViaSite(env, { query, ip, fetchImpl }) {
+async function askViaSite(env, { query, ip, surface, ua, fetchImpl }) {
   const secret = typeof env?.ASSISTANT_SERVICE_SECRET === 'string' ? env.ASSISTANT_SERVICE_SECRET.trim() : '';
   if (!secret) return { configured: false };
 
+  const headers = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${secret}`,
+    'X-Client-IP': ip || 'unknown',
+    'X-Caller-Surface': surface || 'mcp',
+  };
+  if (ua) {
+    headers['X-Caller-UA'] = String(ua).slice(0, 120);
+  }
+
   const response = await fetchImpl(CHAT_ENDPOINT, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${secret}`,
-      'X-Client-IP': ip || 'unknown',
-    },
+    headers,
     body: JSON.stringify({ messages: [{ role: 'user', content: query }] }),
   });
   if (!response.ok) {
@@ -233,6 +291,9 @@ async function askViaSite(env, { query, ip, fetchImpl }) {
   const payload = await response.json().catch(() => null);
   if (payload?.action === 'answer' && typeof payload.text === 'string' && payload.text.trim()) {
     return { configured: true, answer: payload.text.trim(), sources: Array.isArray(payload.sources) ? payload.sources : [] };
+  }
+  if (payload?.action === 'contact_form' && payload?.reason === 'rate_limited') {
+    return { configured: true, rateLimited: true };
   }
   if (payload?.action === 'contact_form') {
     return { configured: true, contact: true };
@@ -257,19 +318,33 @@ function citationFromSource(source) {
 }
 
 export async function callAsk(args, ctx = {}) {
-  const { env, ip, fetchImpl = fetch } = ctx;
+  const { env, ip, ua = '', fetchImpl = fetch } = ctx;
+  if (isBlockedAskBot(ua)) {
+    return {
+      isError: true,
+      content: [{
+        type: 'text',
+        text: 'Automated crawlers and directory probes cannot invoke the LLM-backed ask tool. Use the free search or list_topics tools instead.',
+      }],
+    };
+  }
+
   const query = String(args?.query ?? '').trim();
   if (!query || query.length > ASK_QUERY_MAX) {
     return { isError: true, content: [{ type: 'text', text: `query must be a non-empty string of at most ${ASK_QUERY_MAX} characters.` }] };
   }
 
-  if (!(await allowAsk(env, ip))) {
+  const surface = classifyCallerSurface(ua);
+  if (!(await allowAsk(env, ip, surface))) {
     return { isError: true, content: [{ type: 'text', text: 'Rate limit reached. Try again in a few minutes.' }] };
   }
 
-  const outcome = await askViaSite(env, { query, ip, fetchImpl });
+  const outcome = await askViaSite(env, { query, ip, surface, ua, fetchImpl });
   if (!outcome.configured) {
     return { isError: true, content: [{ type: 'text', text: 'Generation is not configured on this deployment (missing ASSISTANT_SERVICE_SECRET); use `search` instead.' }] };
+  }
+  if (outcome.rateLimited) {
+    return { isError: true, content: [{ type: 'text', text: 'Rate limit reached. Try again in a few minutes.' }] };
   }
   if (outcome.contact) {
     return {
@@ -490,7 +565,7 @@ export default {
 
     if (Array.isArray(body)) {
       const replies = [];
-      const context = { env, ip: resolveRequestIp(request, env), fetchImpl: fetch };
+      const context = { env, ip: resolveRequestIp(request, env), ua, fetchImpl: fetch };
       for (const message of body) {
         const reply = await handleRpcMessage(message, context);
         writeUsage(env, usageLabel(message, reply), ua);
@@ -499,7 +574,7 @@ export default {
       return replies.length ? json(replies) : new Response(null, { status: 202, headers: CORS_HEADERS });
     }
 
-    const reply = await handleRpcMessage(body, { env, ip: resolveRequestIp(request, env), fetchImpl: fetch });
+    const reply = await handleRpcMessage(body, { env, ip: resolveRequestIp(request, env), ua, fetchImpl: fetch });
     writeUsage(env, usageLabel(body, reply), ua);
     return reply ? json(reply) : new Response(null, { status: 202, headers: CORS_HEADERS });
   },
